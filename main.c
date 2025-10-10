@@ -348,7 +348,7 @@ static COLD void init(void) {
     memset(&g_cache, 0, sizeof(g_cache));
     if (!cpu_is_amd()) {
         fputs("polybar-cpupower-c: AMD Ryzen HX370 only\n", stderr);
-        _exit(0);
+        exit(0);
     }
 
     set_low_priority_affinity();
@@ -368,5 +368,5 @@ int main(void) {
     save_cache(&g_cache);
     print_metrics(&metrics);
 
-    _exit(0);
+    return 0;
 }
