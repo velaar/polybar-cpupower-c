@@ -1,6 +1,6 @@
 # EXTREME Optimization Makefile for HX370
 TARGET = hx370-metrics
-SRC = hx370-metrics-extreme.c
+SRC = main.c
 
 # Compiler
 CC = clang
@@ -8,11 +8,6 @@ CFLAGS = -std=gnu11 -Wall -Wextra -Werror
 
 # Suppress specific warnings that are false positives
 CFLAGS += -Wno-unknown-attributes
-
-# Active core detection method (0=freq>0, 1=threshold, 2=C-state)
-# 1 = RECOMMENDED (balanced speed/accuracy)
-ACTIVE_METHOD ?= 1
-CFLAGS += -DACTIVE_DETECTION_METHOD=$(ACTIVE_METHOD)
 
 # EXTREME optimization flags
 OPT_FLAGS = -O3 -march=native -mtune=native -flto=thin
@@ -54,11 +49,8 @@ pgo: pgo-clean
 	@mkdir -p $(PROFDIR)
 	$(CC) $(CFLAGS) $(OPT_FLAGS) -fprofile-generate=$(PROFDIR) $(SRC) -o $(TARGET)-profgen $(LDFLAGS)
 	
-	@echo "==> Stage 2: Training (200 iterations)..."
-	@for i in $$(seq 1 200); do \
-		./$(TARGET)-profgen > /dev/null 2>&1; \
-		if [ $$((i % 10)) -eq 0 ]; then sleep 0.001; fi; \
-	done
+	@echo "==> Stage 2: Training (400 iterations)..."
+	@bash -c "for i in {1..400}; do ./$(TARGET)-profgen > /dev/null 2>&1; if (( i % 10 == 0 )); then sleep 0.001; fi; done"
 	
 	@echo "==> Stage 3: Merging profiles..."
 	llvm-profdata merge -output=$(PROFDATA) $(PROFDIR)/*.profraw
@@ -114,7 +106,7 @@ test: $(TARGET)
 benchmark: $(TARGET)
 	@which hyperfine > /dev/null || (echo "Install: cargo install hyperfine" && exit 1)
 	@echo "Benchmarking on Zen 5c core..."
-	@hyperfine --warmup 20 --runs 200 --style full './$(TARGET)'
+	@hyperfine --warmup 50 --runs 10000 --style full './$(TARGET)'
 
 # Detailed benchmark with statistics
 benchmark-detailed: $(TARGET)
