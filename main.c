@@ -70,25 +70,31 @@ typedef struct __attribute__((packed, aligned(2))) {
 
 static cache_t g_cache __attribute__((aligned(64)));
 
-static ALWAYS_INLINE char *append_u32(char *p, uint32_t v) {
-    char tmp[10];
-    unsigned idx = 0u;
+static ALWAYS_INLINE char *append_char(char *p, char c) {
+    *p++ = c;
+    return p;
+}
 
-    do {
-        tmp[idx++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    } while (v);
-
-    while (idx) {
-        *p++ = tmp[--idx];
+static ALWAYS_INLINE char *append_str(char *p, const char *s) {
+    while (*s) {
+        *p++ = *s++;
     }
     return p;
 }
 
-static ALWAYS_INLINE char *append_two_digits(char *p, uint32_t v) {
-    *p++ = (char)('0' + (v / 10u));
-    *p++ = (char)('0' + (v % 10u));
-    return p;
+static ALWAYS_INLINE char *append_u32(char *p, uint32_t v) {
+    char tmp[10];
+    char *end = tmp + sizeof(tmp);
+    char *cur = end;
+
+    do {
+        *(--cur) = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v);
+
+    size_t len = (size_t)(end - cur);
+    memcpy(p, cur, len);
+    return p + len;
 }
 
 static ALWAYS_INLINE uint32_t fast_atou32(const char *s) {
@@ -599,55 +605,59 @@ static HOT void print_metrics(const metrics_t *m) {
     char buf[160];
     char *p = buf;
 
-    p = append_u32(p, m->active_cores);
-    *p++ = 'x';
+    if (m->active_cores) {
+        p = append_u32(p, m->active_cores);
+    } else {
+        p = append_char(p, '0');
+    }
+
+    p = append_char(p, 'x');
 
     if (m->avg_freq_mhz >= 1000u) {
         uint32_t whole = m->avg_freq_mhz / 1000u;
-        uint32_t rem = m->avg_freq_mhz - whole * 1000u;
+        uint32_t rem = m->avg_freq_mhz % 1000u;
         uint32_t tenths = (rem + 50u) / 100u;
         if (tenths >= 10u) {
             ++whole;
-            tenths = 0u;
+            tenths -= 10u;
         }
         p = append_u32(p, whole);
-        *p++ = '.';
-        *p++ = (char)('0' + tenths);
-        *p++ = 'G';
+        p = append_char(p, '.');
+        p = append_char(p, (char)('0' + tenths));
+        p = append_char(p, 'G');
     } else {
         p = append_u32(p, m->avg_freq_mhz);
-        *p++ = 'M';
+        p = append_char(p, 'M');
     }
 
-    *p++ = ' ';
-    *p++ = '@';
+    p = append_char(p, ' ');
+    p = append_char(p, '@');
 
     uint32_t centiw = m->power_centiw;
     uint32_t watts_whole = centiw / 100u;
-    uint32_t watts_frac = centiw - watts_whole * 100u;
+    uint32_t watts_frac = centiw % 100u;
 
     p = append_u32(p, watts_whole);
-    *p++ = '.';
-    p = append_two_digits(p, watts_frac);
-    *p++ = 'W';
-    *p++ = ' ';
+    p = append_char(p, '.');
+    p = append_char(p, (char)('0' + (watts_frac / 10u)));
+    p = append_char(p, (char)('0' + (watts_frac % 10u)));
+    p = append_char(p, 'W');
+    p = append_char(p, ' ');
 
     p = append_u32(p, m->cpu_temp_c);
-    *p++ = (char)0xC2;
-    *p++ = (char)0xB0;
-    *p++ = 'C';
-    *p++ = ' ';
+    p = append_char(p, (char)0xC2);
+    p = append_char(p, (char)0xB0);
+    p = append_char(p, 'C');
+    p = append_char(p, ' ');
 
-    memcpy(p, fan_icon, sizeof(fan_icon) - 1u);
-    p += sizeof(fan_icon) - 1u;
-    *p++ = ' ';
+    p = append_str(p, fan_icon);
+    p = append_char(p, ' ');
     p = append_u32(p, m->fan_rpm);
-    memcpy(p, "rpm  [", 6u);
-    p += 6u;
+    p = append_str(p, "rpm  [");
     p = append_u32(p, m->fan_percent);
-    *p++ = '%';
-    *p++ = ']';
-    *p++ = '\n';
+    p = append_char(p, '%');
+    p = append_char(p, ']');
+    p = append_char(p, '\n');
 
     write(STDOUT_FILENO, buf, (size_t)(p - buf));
 }
