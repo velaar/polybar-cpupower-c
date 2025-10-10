@@ -55,11 +55,10 @@ pgo: pgo-clean
 	
 	@echo "==> Stage 2: Training ($(PGO_ITERATIONS) iterations)..."
 	@echo "    This will take a few minutes..."
-	@bash -c "for i in {1..$(PGO_ITERATIONS)}; do \
+	@bash -c "for ((i = 1; i <= $(PGO_ITERATIONS); ++i)); do \
 		./$(TARGET)-profgen > /dev/null 2>&1; \
-		if (( i % 1000 == 0 )); then \
-			echo \"    Progress: $$i/$(PGO_ITERATIONS)\"; \
-			sleep 0.01; \
+		if (( i % 1000 == 0 || i == $(PGO_ITERATIONS) )); then \
+			printf '    Progress: %d/%d\n' "$$i" $(PGO_ITERATIONS); \
 		fi; \
 	done"
 	
