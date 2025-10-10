@@ -18,19 +18,14 @@
  */
 
 #define CACHE_FILE "/tmp/.hx370_metrics_cache"
-#define CACHE_MAGIC 0x48583337u
+#define CACHE_MAGIC 0x48583338u
 #define MAX_CORES 12
 #define AFFINITY_CORE 4
 #define ACTIVE_FREQ_THRESHOLD 1400000u
 #define MIN_SAMPLE_NS 5000000000ull
 #define AMD_VENDOR "AuthenticAMD"
 
-// Debug mode - set via environment or compile flag
-#ifndef DEBUG_MODE
-#define DEBUG_MODE 0
-#endif
-
-#define DEBUG_PRINT(...) do { if (DEBUG_MODE || getenv("HX370_DEBUG")) fprintf(stderr, __VA_ARGS__); } while(0)
+#define DEBUG_PRINT(...) ((void)0)
 
 #define likely(x)   __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
@@ -53,8 +48,15 @@ typedef struct __attribute__((packed, aligned(8))) {
     uint64_t last_energy_uj;
     uint64_t last_timestamp_ns;
     uint16_t last_power_centiw;
-    uint8_t _pad1[6];
+    uint16_t fan_pwm_max_cached;
+    uint8_t flags;
+    uint8_t _pad1[3];
 } cache_t;
+
+#define CACHE_FLAG_POWER_IS_DIRECT 0x01u
+#define CACHE_FLAG_HAS_FAN_PWM_MAX 0x02u
+#define CACHE_FLAG_VENDOR_CHECKED  0x04u
+#define CACHE_FLAG_VENDOR_IS_AMD   0x08u
 
 typedef struct __attribute__((packed, aligned(2))) {
     uint8_t active_cores;
@@ -272,9 +274,32 @@ static COLD void find_powercap_energy(char *out, size_t len) {
     closedir(dir);
 }
 
+static COLD void cache_fan_pwm_properties(cache_t *c) {
+    c->fan_pwm_max_cached = 255u;
+
+    if (!c->fan_pwm[0]) {
+        c->flags &= ~CACHE_FLAG_HAS_FAN_PWM_MAX;
+        return;
+    }
+
+    if (!c->fan_pwm_max[0]) {
+        c->flags &= ~CACHE_FLAG_HAS_FAN_PWM_MAX;
+        return;
+    }
+
+    uint32_t pwm_max = read_u32_limited(c->fan_pwm_max, 65535u);
+    if (pwm_max > 0u) {
+        c->fan_pwm_max_cached = (uint16_t)pwm_max;
+        c->flags |= CACHE_FLAG_HAS_FAN_PWM_MAX;
+    } else {
+        c->flags &= ~CACHE_FLAG_HAS_FAN_PWM_MAX;
+    }
+}
+
 static COLD void build_cache(cache_t *c) {
     memset(c, 0, sizeof(*c));
     c->magic = CACHE_MAGIC;
+    c->fan_pwm_max_cached = 255u;
 
     DEBUG_PRINT("\n[INFO] Building cache...\n");
 
@@ -306,10 +331,13 @@ static COLD void build_cache(cache_t *c) {
     }
 
     // GPD Fan - try platform device first
-    find_gpd_fan(c->fan_rpm, sizeof(c->fan_rpm), 
+    find_gpd_fan(c->fan_rpm, sizeof(c->fan_rpm),
                  c->fan_pwm, sizeof(c->fan_pwm),
                  c->fan_pwm_max, sizeof(c->fan_pwm_max));
-    
+    if (c->fan_pwm[0]) {
+        cache_fan_pwm_properties(c);
+    }
+
     // If GPD fan not found, try other fan controllers
     if (!c->fan_rpm[0]) {
         DEBUG_PRINT("[INFO] Trying alternative fan controllers...\n");
@@ -317,17 +345,23 @@ static COLD void build_cache(cache_t *c) {
         if (c->fan_rpm[0]) {
             find_hwmon_path("thinkpad", c->fan_pwm, sizeof(c->fan_pwm), "pwm1");
             find_hwmon_path("thinkpad", c->fan_pwm_max, sizeof(c->fan_pwm_max), "pwm1_max");
+            if (c->fan_pwm[0]) {
+                cache_fan_pwm_properties(c);
+            }
         }
     }
-    
+
     if (!c->fan_rpm[0]) {
         find_hwmon_path("asus", c->fan_rpm, sizeof(c->fan_rpm), "fan1_input");
         if (c->fan_rpm[0]) {
             find_hwmon_path("asus", c->fan_pwm, sizeof(c->fan_pwm), "pwm1");
             find_hwmon_path("asus", c->fan_pwm_max, sizeof(c->fan_pwm_max), "pwm1_max");
+            if (c->fan_pwm[0]) {
+                cache_fan_pwm_properties(c);
+            }
         }
     }
-    
+
     if (!c->fan_rpm[0]) {
         DEBUG_PRINT("[WARN] No fan sensor found\n");
     }
@@ -338,17 +372,23 @@ static COLD void build_cache(cache_t *c) {
     if (!c->energy_uj[0]) {
         find_hwmon_path("amdgpu", c->energy_uj, sizeof(c->energy_uj), "power1_input");
     }
-    
+
     // If amdgpu not found, try powercap as fallback
     if (!c->energy_uj[0]) {
         DEBUG_PRINT("[INFO] amdgpu power not found, trying powercap...\n");
         find_powercap_energy(c->energy_uj, sizeof(c->energy_uj));
     }
-    
+
     if (!c->energy_uj[0]) {
         DEBUG_PRINT("[WARN] Power measurement not available\n");
+        c->flags &= ~CACHE_FLAG_POWER_IS_DIRECT;
     } else {
         DEBUG_PRINT("[OK] Power sensor: %s\n", c->energy_uj);
+        if (strstr(c->energy_uj, "power1_")) {
+            c->flags |= CACHE_FLAG_POWER_IS_DIRECT;
+        } else {
+            c->flags &= ~CACHE_FLAG_POWER_IS_DIRECT;
+        }
     }
 
     DEBUG_PRINT("[INFO] Cache built successfully\n\n");
@@ -437,11 +477,7 @@ static HOT void get_cpu_power(metrics_t *m) {
         return;
     }
 
-    // Check if this is amdgpu power (microwatts) or energy (microjoules)
-    // amdgpu sensors contain "power1_" in path, energy sensors contain "energy_uj"
-    int is_power_sensor = (strstr(g_cache.energy_uj, "power1_") != NULL);
-    
-    if (is_power_sensor) {
+    if (g_cache.flags & CACHE_FLAG_POWER_IS_DIRECT) {
         // Direct power reading in microwatts (like cpupower.c)
         uint64_t power_uw = read_u64(g_cache.energy_uj);
         if (power_uw > 0) {
@@ -503,19 +539,22 @@ static HOT void get_fan_metrics(metrics_t *m) {
     } else {
         DEBUG_PRINT("[FAN] No RPM sensor\n");
     }
-    
+
     if (g_cache.fan_pwm[0]) {
         uint32_t pwm = read_u32_limited(g_cache.fan_pwm, 65535u);
         uint32_t pwm_max = 255u;  // Standard PWM max
-        
-        // Try to read actual max if available
-        if (g_cache.fan_pwm_max[0]) {
+
+        if (g_cache.flags & CACHE_FLAG_HAS_FAN_PWM_MAX) {
+            pwm_max = g_cache.fan_pwm_max_cached;
+        } else if (g_cache.fan_pwm_max[0]) {
             uint32_t read_max = read_u32_limited(g_cache.fan_pwm_max, 65535u);
             if (read_max > 0) {
                 pwm_max = read_max;
+                g_cache.fan_pwm_max_cached = (uint16_t)read_max;
+                g_cache.flags |= CACHE_FLAG_HAS_FAN_PWM_MAX;
             }
         }
-        
+
         if (pwm_max > 0) {
             uint32_t percent = (pwm * 100u + pwm_max / 2u) / pwm_max;
             if (percent > 100u) percent = 100u;
@@ -556,41 +595,35 @@ static HOT void print_metrics(const metrics_t *m) {
 
 static COLD void init(void) {
     memset(&g_cache, 0, sizeof(g_cache));
-    
-    if (!cpu_is_amd()) {
-        fputs("polybar-cpupower-c: AMD Ryzen HX370 optimized (works on other AMD CPUs too)\n", stderr);
-        // Don't exit - continue anyway for debugging
-    }
-
-    set_low_priority_affinity();
-
     if (!load_cache(&g_cache)) {
         build_cache(&g_cache);
     }
+
+    if (!(g_cache.flags & CACHE_FLAG_VENDOR_CHECKED)) {
+        if (cpu_is_amd()) {
+            g_cache.flags |= CACHE_FLAG_VENDOR_CHECKED | CACHE_FLAG_VENDOR_IS_AMD;
+        } else {
+            g_cache.flags |= CACHE_FLAG_VENDOR_CHECKED;
+            g_cache.flags &= ~CACHE_FLAG_VENDOR_IS_AMD;
+        }
+    }
+
+    if (!(g_cache.flags & CACHE_FLAG_VENDOR_IS_AMD)) {
+        fputs("polybar-cpupower-c: AMD Ryzen HX370 optimized (works on other AMD CPUs too)\n", stderr);
+    }
+
+    set_low_priority_affinity();
     PREFETCH(&g_cache);
 }
 
 int main(void) HOT;
 int main(void) {
-    // Check for debug mode
-    if (getenv("HX370_DEBUG")) {
-        fprintf(stderr, "\n=== HX370 Metrics Debug Mode ===\n\n");
-    }
-    
     init();
 
     metrics_t metrics;
     collect_metrics(&metrics);
     save_cache(&g_cache);
     print_metrics(&metrics);
-
-    if (getenv("HX370_DEBUG")) {
-        fprintf(stderr, "\n=== Debug mode complete ===\n");
-        if (g_cache.last_power_centiw == 0 && g_cache.energy_uj[0]) {
-            fprintf(stderr, "\nNOTE: Power will show on next run (need 5+ second interval)\n");
-            fprintf(stderr, "Run again after 5 seconds to see power measurement.\n");
-        }
-    }
 
     return 0;
 }
