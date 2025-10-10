@@ -53,10 +53,11 @@ typedef struct __attribute__((packed, aligned(8))) {
     uint8_t _pad1[3];
 } cache_t;
 
-#define CACHE_FLAG_POWER_IS_DIRECT 0x01u
-#define CACHE_FLAG_HAS_FAN_PWM_MAX 0x02u
-#define CACHE_FLAG_VENDOR_CHECKED  0x04u
-#define CACHE_FLAG_VENDOR_IS_AMD   0x08u
+#define CACHE_FLAG_POWER_IS_DIRECT    0x01u
+#define CACHE_FLAG_HAS_FAN_PWM_MAX    0x02u
+#define CACHE_FLAG_VENDOR_CHECKED     0x04u
+#define CACHE_FLAG_VENDOR_IS_AMD      0x08u
+#define CACHE_FLAG_SCHED_CONFIGURED   0x10u
 
 typedef struct __attribute__((packed, aligned(2))) {
     uint8_t active_cores;
@@ -68,6 +69,33 @@ typedef struct __attribute__((packed, aligned(2))) {
 } metrics_t;
 
 static cache_t g_cache __attribute__((aligned(64)));
+
+static ALWAYS_INLINE char *append_char(char *p, char c) {
+    *p++ = c;
+    return p;
+}
+
+static ALWAYS_INLINE char *append_str(char *p, const char *s) {
+    while (*s) {
+        *p++ = *s++;
+    }
+    return p;
+}
+
+static ALWAYS_INLINE char *append_u32(char *p, uint32_t v) {
+    char tmp[10];
+    char *end = tmp + sizeof(tmp);
+    char *cur = end;
+
+    do {
+        *(--cur) = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v);
+
+    size_t len = (size_t)(end - cur);
+    memcpy(p, cur, len);
+    return p + len;
+}
 
 static ALWAYS_INLINE uint32_t fast_atou32(const char *s) {
     uint32_t v = 0;
@@ -573,24 +601,65 @@ static HOT void collect_metrics(metrics_t *m) {
 }
 
 static HOT void print_metrics(const metrics_t *m) {
+    static const char fan_icon[] = "󰈐";
     char buf[160];
     char *p = buf;
 
-    const char cpu_icon[] = "";
-    const char fan_icon[] = "󰈐";
-
-    p += sprintf(p, "%s ", cpu_icon);
-    if (m->avg_freq_mhz >= 1000u) {
-        p += sprintf(p, "%ux%.1fG", m->active_cores, m->avg_freq_mhz / 1000.0);
+    if (m->active_cores) {
+        p = append_u32(p, m->active_cores);
     } else {
-        p += sprintf(p, "%ux%uM", m->active_cores, m->avg_freq_mhz);
+        p = append_char(p, '0');
     }
 
-    double watts = m->power_centiw / 100.0;
-    p += sprintf(p, "@%.2fW %u°C %s %urpm  ", watts, m->cpu_temp_c, fan_icon, m->fan_rpm);
-    p += sprintf(p, "[%u%%]", m->fan_percent);
+    p = append_char(p, 'x');
 
-    puts(buf);
+    if (m->avg_freq_mhz >= 1000u) {
+        uint32_t whole = m->avg_freq_mhz / 1000u;
+        uint32_t rem = m->avg_freq_mhz % 1000u;
+        uint32_t tenths = (rem + 50u) / 100u;
+        if (tenths >= 10u) {
+            ++whole;
+            tenths -= 10u;
+        }
+        p = append_u32(p, whole);
+        p = append_char(p, '.');
+        p = append_char(p, (char)('0' + tenths));
+        p = append_char(p, 'G');
+    } else {
+        p = append_u32(p, m->avg_freq_mhz);
+        p = append_char(p, 'M');
+    }
+
+    p = append_char(p, ' ');
+    p = append_char(p, '@');
+
+    uint32_t centiw = m->power_centiw;
+    uint32_t watts_whole = centiw / 100u;
+    uint32_t watts_frac = centiw % 100u;
+
+    p = append_u32(p, watts_whole);
+    p = append_char(p, '.');
+    p = append_char(p, (char)('0' + (watts_frac / 10u)));
+    p = append_char(p, (char)('0' + (watts_frac % 10u)));
+    p = append_char(p, 'W');
+    p = append_char(p, ' ');
+
+    p = append_u32(p, m->cpu_temp_c);
+    p = append_char(p, (char)0xC2);
+    p = append_char(p, (char)0xB0);
+    p = append_char(p, 'C');
+    p = append_char(p, ' ');
+
+    p = append_str(p, fan_icon);
+    p = append_char(p, ' ');
+    p = append_u32(p, m->fan_rpm);
+    p = append_str(p, "rpm  [");
+    p = append_u32(p, m->fan_percent);
+    p = append_char(p, '%');
+    p = append_char(p, ']');
+    p = append_char(p, '\n');
+
+    write(STDOUT_FILENO, buf, (size_t)(p - buf));
 }
 
 static COLD void init(void) {
@@ -612,7 +681,10 @@ static COLD void init(void) {
         fputs("polybar-cpupower-c: AMD Ryzen HX370 optimized (works on other AMD CPUs too)\n", stderr);
     }
 
-    set_low_priority_affinity();
+    if (!(g_cache.flags & CACHE_FLAG_SCHED_CONFIGURED)) {
+        set_low_priority_affinity();
+        g_cache.flags |= CACHE_FLAG_SCHED_CONFIGURED;
+    }
     PREFETCH(&g_cache);
 }
 
